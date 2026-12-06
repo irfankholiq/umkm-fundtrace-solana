@@ -1,6 +1,7 @@
 # UMKM Fund Trace — Sistem Pelacakan Dana UMKM Berbasis Blockchain & AI RAG
 
-**Irfan Kholiqul Izam**
+**Nama  : Irfan Kholiqul Izam**
+**Nim  : G.231.24.0066**
 
 **UMKM Fund Trace** adalah prototype aplikasi web untuk melacak penyaluran dan penggunaan dana bantuan UMKM secara transparan, akuntabel, dan mudah diaudit. Sistem ini memadukan pencatatan ledger bergaya blockchain (simulasi), koneksi **Phantom Wallet (Solana Devnet)**, kontrol akses berbasis peran (**RBAC**), serta **AI Assistant berbasis Retrieval-Augmented Generation (RAG)**.
 
