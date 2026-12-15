@@ -190,7 +190,7 @@ describe("RAG AI provider config and Gemini 404 model auto-fallback", () => {
                 supportedGenerationMethods: ["embedContent"],
               },
               {
-                name: "models/gemini-3.8-flash",
+                name: "models/gemini-4-hydrogen",
                 supportedGenerationMethods: ["generateContent"],
               },
             ],
@@ -204,18 +204,18 @@ describe("RAG AI provider config and Gemini 404 model auto-fallback", () => {
           { status: 200 },
         );
       }
-      if (url.includes("gemini-2.5-flash:generateContent")) {
-        return new Response(
-          JSON.stringify({ error: { code: 404, message: "not found", status: "NOT_FOUND" } }),
-          { status: 404 },
-        );
-      }
-      if (url.includes("gemini-3.8-flash:generateContent")) {
+      if (url.includes("gemini-4-hydrogen:generateContent")) {
         return new Response(
           JSON.stringify({
             candidates: [{ content: { parts: [{ text: "Jawaban RAG valid." }] } }],
           }),
           { status: 200 },
+        );
+      }
+      if (url.includes(":generateContent")) {
+        return new Response(
+          JSON.stringify({ error: { code: 404, message: "not found", status: "NOT_FOUND" } }),
+          { status: 404 },
         );
       }
       return new Response("unexpected url: " + url, { status: 500 });
@@ -229,6 +229,6 @@ describe("RAG AI provider config and Gemini 404 model auto-fallback", () => {
     const answer = await generateAnswer("tes prompt");
     expect(answer).toBe("Jawaban RAG valid.");
     expect(getAiStatus().embeddingModel).toBe("gemini-embedding-2");
-    expect(getAiStatus().generationModel).toBe("gemini-3.8-flash");
+    expect(getAiStatus().generationModel).toBe("gemini-4-hydrogen");
   });
 });

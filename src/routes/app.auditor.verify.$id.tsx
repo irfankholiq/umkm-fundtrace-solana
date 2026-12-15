@@ -1,11 +1,10 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { CheckCircle2, FileText, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, FileText, Loader2, ShieldAlert, XCircle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Hash, PageHeader, SimBadge, StatusBadge } from "@/components/app/ui-bits";
+import { ChainBadge, ChainModeSwitch, Hash, PageHeader, StatusBadge } from "@/components/app/ui-bits";
 import {
   AlertDialog,
-  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -27,6 +26,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { simHash } from "@/lib/data/blockchain";
 import { fmtDate, rupiah } from "@/lib/data/calc";
+import { getPhantomProvider } from "@/lib/data/solana";
 import { api, useDb } from "@/lib/data/store";
 
 export const Route = createFileRoute("/app/auditor/verify/$id")({ component: VerifyDetail });
@@ -36,6 +36,8 @@ function VerifyDetail() {
   const db = useDb();
   const [reason, setReason] = useState("");
   const [action, setAction] = useState<"Terverifikasi" | "Ditolak" | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [useSolana, setUseSolana] = useState(() => Boolean(getPhantomProvider()));
   const [checked, setChecked] = useState<boolean | null>(null);
   const r = db.reports.find((x) => x.id === id);
   if (!r)
@@ -51,12 +53,21 @@ function VerifyDetail() {
   const tx = db.ledger.find((t) => t.id === r.txId)!;
   const logs = db.audit.filter((l) => l.entityId === r.id);
 
-  const doIt = () => {
+  const doIt = async () => {
     if (!action) return;
-    const res = api.review(r.id, action, reason);
-    setAction(null);
-    if (!res.ok) return void toast.error(res.error);
-    toast.success(`Laporan ${action === "Terverifikasi" ? "diverifikasi" : "ditolak"} • ${res.id}`);
+    setSubmitting(true);
+    try {
+      const res = await api.reviewOnChain(r.id, action, reason, useSolana);
+      setAction(null);
+      if (!res.ok) return void toast.error(res.error);
+      toast.success(
+        res.source === "SOLANA_DEVNET"
+          ? `Laporan ${action === "Terverifikasi" ? "diverifikasi" : "ditolak"} di Solana Devnet • ${res.id}`
+          : `Laporan ${action === "Terverifikasi" ? "diverifikasi" : "ditolak"} • ${res.id}`,
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -132,7 +143,7 @@ function VerifyDetail() {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center justify-between text-base">
-                Pencocokan hash <SimBadge />
+                Pencocokan hash <ChainBadge source={tx.source} explorerUrl={tx.explorerUrl} />
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
@@ -178,12 +189,14 @@ function VerifyDetail() {
                   <Label>Catatan / alasan (wajib jika ditolak)</Label>
                   <Textarea value={reason} onChange={(e) => setReason(e.target.value)} />
                 </div>
+                <ChainModeSwitch useSolana={useSolana} onChange={setUseSolana} />
                 <div className="flex gap-2">
-                  <Button onClick={() => setAction("Terverifikasi")}>
+                  <Button onClick={() => setAction("Terverifikasi")} disabled={submitting}>
                     <CheckCircle2 className="h-4 w-4" /> Verifikasi
                   </Button>
                   <Button
                     variant="destructive"
+                    disabled={submitting}
                     onClick={() =>
                       reason.trim().length < 5
                         ? toast.error("Alasan penolakan minimal 5 karakter.")
@@ -215,19 +228,24 @@ function VerifyDetail() {
           </Card>
         </div>
       </div>
-      <AlertDialog open={!!action} onOpenChange={(o) => !o && setAction(null)}>
+      <AlertDialog open={!!action} onOpenChange={(o) => !o && !submitting && setAction(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {action === "Terverifikasi" ? "Verifikasi laporan?" : "Tolak laporan?"}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              Keputusan dicatat ke audit log dan ledger simulasi, dan tidak dapat dibatalkan.
+              {useSolana
+                ? "Phantom Wallet akan terbuka untuk mencatat keputusan audit ke Solana Devnet. Keputusan tidak dapat dibatalkan."
+                : "Keputusan dicatat ke audit log dan ledger simulasi, dan tidak dapat dibatalkan."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Batal</AlertDialogCancel>
-            <AlertDialogAction onClick={doIt}>Konfirmasi</AlertDialogAction>
+            <AlertDialogCancel disabled={submitting}>Batal</AlertDialogCancel>
+            <Button onClick={doIt} disabled={submitting}>
+              {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+              {submitting ? "Memproses di Solana..." : "Konfirmasi"}
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

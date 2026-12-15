@@ -3,9 +3,11 @@
 import { mockChain, simHash } from "./blockchain";
 import { validateAllocation, validateUsage } from "./calc";
 import type { TxInput } from "./blockchain";
-import type { Account, DbState, Program, ProgramStatus, Umkm, UsageReport } from "./types";
+import type { OnChainProof } from "./solana";
+import type { Account, DbState, LedgerTx, Program, ProgramStatus, Umkm, UsageReport } from "./types";
 
 export type Result = { ok: true; db: DbState; id: string } | { ok: false; error: string };
+export type TxPrepareResult = { ok: true; input: TxInput } | { ok: false; error: string };
 
 const pad = (n: number, w = 3) => String(n).padStart(w, "0");
 const nextId = (prefix: string, n: number) => `${prefix}-${pad(n + 1)}`;
@@ -35,7 +37,11 @@ function log(
   };
 }
 
-function record(db: DbState, input: Omit<TxInput, "id">): { db: DbState; id: string } {
+function record(
+  db: DbState,
+  input: Omit<TxInput, "id">,
+  onChain?: OnChainProof,
+): { db: DbState; id: string } {
   const id = nextId("TX", db.ledger.length);
   const ordered: TxInput = {
     id,
@@ -47,7 +53,23 @@ function record(db: DbState, input: Omit<TxInput, "id">): { db: DbState; id: str
     ...(input.docHash ? { docHash: input.docHash } : {}),
     ...(input.refTxId ? { refTxId: input.refTxId } : {}),
   };
-  return { db: { ...db, ledger: [...db.ledger, mockChain.record(ordered, db.ledger)] }, id };
+  let entry: LedgerTx;
+  if (onChain) {
+    const prev = db.ledger[db.ledger.length - 1];
+    entry = {
+      ...ordered,
+      prevHash: prev ? prev.txHash : "0x" + "0".repeat(64),
+      txHash: onChain.txHash,
+      blockNumber: onChain.blockNumber,
+      source: "SOLANA_DEVNET",
+      status: "Terkonfirmasi (Solana Devnet)",
+      signer: onChain.signer,
+      explorerUrl: onChain.explorerUrl,
+    };
+  } else {
+    entry = mockChain.record(ordered, db.ledger);
+  }
+  return { db: { ...db, ledger: [...db.ledger, entry] }, id };
 }
 
 const deny = (actor: Account, ...roles: Account["role"][]) =>
@@ -142,25 +164,42 @@ export function addUmkm(
   };
 }
 
-export function allocate(
+export function prepareAllocationTx(
   db: DbState,
   actor: Account,
   a: { programId: string; umkmId: string; amount: number; note: string },
   now: string,
-): Result {
+): TxPrepareResult {
   const d = deny(actor, "admin");
   if (d) return d;
   const err = validateAllocation(db, a.programId, a.amount);
   if (err) return { ok: false, error: err };
   const u = db.umkms.find((x) => x.id === a.umkmId);
   if (!u) return { ok: false, error: "UMKM tidak ditemukan." };
-  const r = record(db, {
-    type: "ALOKASI",
-    programId: a.programId,
-    recipientPseudoId: u.pseudoId,
-    amount: a.amount,
-    timestamp: now,
-  });
+  return {
+    ok: true,
+    input: {
+      id: nextId("TX", db.ledger.length),
+      type: "ALOKASI",
+      programId: a.programId,
+      recipientPseudoId: u.pseudoId,
+      amount: a.amount,
+      timestamp: now,
+    },
+  };
+}
+
+export function allocate(
+  db: DbState,
+  actor: Account,
+  a: { programId: string; umkmId: string; amount: number; note: string },
+  now: string,
+  onChain?: OnChainProof,
+): Result {
+  const prep = prepareAllocationTx(db, actor, a, now);
+  if (!prep.ok) return prep;
+  const u = db.umkms.find((x) => x.id === a.umkmId)!;
+  const r = record(db, prep.input, onChain);
   const next = {
     ...r.db,
     allocations: [...r.db.allocations, { txId: r.id, umkmId: u.id, note: a.note }],
@@ -172,14 +211,14 @@ export function allocate(
   };
 }
 
-export function correctAllocation(
+export function prepareCorrectionTx(
   db: DbState,
   actor: Account,
   refTxId: string,
   delta: number,
   note: string,
   now: string,
-): Result {
+): TxPrepareResult {
   const d = deny(actor, "admin");
   if (d) return d;
   const ref = db.ledger.find((t) => t.id === refTxId && t.type === "ALOKASI");
@@ -191,14 +230,32 @@ export function correctAllocation(
     const e = validateAllocation(db, ref.programId, delta);
     if (e) return { ok: false, error: e };
   }
-  const r = record(db, {
-    type: "KOREKSI",
-    programId: ref.programId,
-    recipientPseudoId: ref.recipientPseudoId,
-    amount: delta,
-    timestamp: now,
-    refTxId,
-  });
+  return {
+    ok: true,
+    input: {
+      id: nextId("TX", db.ledger.length),
+      type: "KOREKSI",
+      programId: ref.programId,
+      recipientPseudoId: ref.recipientPseudoId,
+      amount: delta,
+      timestamp: now,
+      refTxId,
+    },
+  };
+}
+
+export function correctAllocation(
+  db: DbState,
+  actor: Account,
+  refTxId: string,
+  delta: number,
+  note: string,
+  now: string,
+  onChain?: OnChainProof,
+): Result {
+  const prep = prepareCorrectionTx(db, actor, refTxId, delta, note, now);
+  if (!prep.ok) return prep;
+  const r = record(db, prep.input, onChain);
   return {
     ok: true,
     id: r.id,
@@ -206,7 +263,7 @@ export function correctAllocation(
   };
 }
 
-export function submitUsage(
+export function prepareUsageTx(
   db: DbState,
   actor: Account,
   s: {
@@ -218,7 +275,7 @@ export function submitUsage(
     docName: string;
   },
   now: string,
-): Result {
+): (TxPrepareResult & { ok: true; rid: string; umkmId: string; allocId: string; docContent: string }) | { ok: false; error: string } {
   const d = deny(actor, "umkm");
   if (d) return d;
   const u = db.umkms.find((x) => x.id === actor.umkmId);
@@ -235,42 +292,100 @@ export function submitUsage(
   const rid = `RPT-${pad(db.reports.length + 1)}`;
   const docContent = `INVOICE DEMO\nRef:${rid}\nKategori:${s.category}\nNominal:${s.amount}\nTanggal:${s.date}\nFile:${s.docName}`;
   const docHash = simHash(docContent);
-  const r = record(db, {
-    type: "PENGGUNAAN",
-    programId: s.programId,
-    recipientPseudoId: u.pseudoId,
-    amount: s.amount,
-    timestamp: now,
-    docHash,
-    refTxId: alloc.id,
-  });
-  const rep: UsageReport = {
-    id: rid,
+  return {
+    ok: true,
+    rid,
     umkmId: u.id,
+    allocId: alloc.id,
+    docContent,
+    input: {
+      id: nextId("TX", db.ledger.length),
+      type: "PENGGUNAAN",
+      programId: s.programId,
+      recipientPseudoId: u.pseudoId,
+      amount: s.amount,
+      timestamp: now,
+      docHash,
+      refTxId: alloc.id,
+    },
+  };
+}
+
+export function submitUsage(
+  db: DbState,
+  actor: Account,
+  s: {
+    programId: string;
+    category: string;
+    amount: number;
+    date: string;
+    note: string;
+    docName: string;
+  },
+  now: string,
+  onChain?: OnChainProof,
+): Result {
+  const prep = prepareUsageTx(db, actor, s, now);
+  if (!prep.ok) return prep;
+  const r = record(db, prep.input, onChain);
+  const rep: UsageReport = {
+    id: prep.rid,
+    umkmId: prep.umkmId,
     programId: s.programId,
-    allocationTxId: alloc.id,
+    allocationTxId: prep.allocId,
     category: s.category,
     amount: s.amount,
     date: s.date,
     note: s.note,
     docName: s.docName.trim(),
-    docContent,
-    docHash,
+    docContent: prep.docContent,
+    docHash: prep.input.docHash!,
     status: "Menunggu",
     txId: r.id,
     createdAt: now,
   };
   return {
     ok: true,
-    id: rid,
+    id: prep.rid,
     db: log(
       { ...r.db, reports: [...r.db.reports, rep] },
       actor,
       "Laporan penggunaan diajukan",
-      rid,
+      prep.rid,
       `${s.category} • ${s.amount} • ${r.id}`,
       now,
     ),
+  };
+}
+
+export function prepareReviewTx(
+  db: DbState,
+  actor: Account,
+  reportId: string,
+  decision: "Terverifikasi" | "Ditolak",
+  reason: string,
+  now: string,
+): TxPrepareResult {
+  const d = deny(actor, "auditor");
+  if (d) return d;
+  const rep = db.reports.find((r) => r.id === reportId);
+  if (!rep) return { ok: false, error: "Laporan tidak ditemukan." };
+  if (rep.status !== "Menunggu") return { ok: false, error: "Laporan sudah diperiksa." };
+  if (decision === "Ditolak" && reason.trim().length < 5)
+    return { ok: false, error: "Alasan penolakan minimal 5 karakter." };
+  const u = db.umkms.find((x) => x.id === rep.umkmId)!;
+  return {
+    ok: true,
+    input: {
+      id: nextId("TX", db.ledger.length),
+      type: decision === "Terverifikasi" ? "VERIFIKASI" : "PENOLAKAN",
+      programId: rep.programId,
+      recipientPseudoId: u.pseudoId,
+      amount: 0,
+      timestamp: now,
+      docHash: rep.docHash,
+      refTxId: rep.txId,
+    },
   };
 }
 
@@ -281,24 +396,11 @@ export function reviewReport(
   decision: "Terverifikasi" | "Ditolak",
   reason: string,
   now: string,
+  onChain?: OnChainProof,
 ): Result {
-  const d = deny(actor, "auditor");
-  if (d) return d;
-  const rep = db.reports.find((r) => r.id === reportId);
-  if (!rep) return { ok: false, error: "Laporan tidak ditemukan." };
-  if (rep.status !== "Menunggu") return { ok: false, error: "Laporan sudah diperiksa." };
-  if (decision === "Ditolak" && reason.trim().length < 5)
-    return { ok: false, error: "Alasan penolakan minimal 5 karakter." };
-  const u = db.umkms.find((x) => x.id === rep.umkmId)!;
-  const r = record(db, {
-    type: decision === "Terverifikasi" ? "VERIFIKASI" : "PENOLAKAN",
-    programId: rep.programId,
-    recipientPseudoId: u.pseudoId,
-    amount: 0,
-    timestamp: now,
-    docHash: rep.docHash,
-    refTxId: rep.txId,
-  });
+  const prep = prepareReviewTx(db, actor, reportId, decision, reason, now);
+  if (!prep.ok) return prep;
+  const r = record(db, prep.input, onChain);
   const reports = r.db.reports.map((x) =>
     x.id === reportId
       ? {

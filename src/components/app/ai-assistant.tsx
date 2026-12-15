@@ -97,6 +97,9 @@ function buildContextData(
         amount: tx.amount,
         timestamp: tx.timestamp,
         programId: tx.programId,
+        source: tx.source,
+        txHash: tx.txHash,
+        ...(tx.explorerUrl ? { explorerUrl: tx.explorerUrl } : {}),
       })),
       recentReports: myReports.slice(-5).map((r) => ({
         id: r.id,
@@ -124,6 +127,9 @@ function buildContextData(
         amount: tx.amount,
         timestamp: tx.timestamp,
         programId: tx.programId,
+        source: tx.source,
+        txHash: tx.txHash,
+        ...(tx.explorerUrl ? { explorerUrl: tx.explorerUrl } : {}),
       })),
       recentReports: db.reports.slice(-5).map((r) => ({
         id: r.id,

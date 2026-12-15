@@ -45,6 +45,9 @@ const AskSchema = z.object({
             amount: z.number(),
             timestamp: z.string(),
             programId: z.string(),
+            source: z.string().optional(),
+            txHash: z.string().optional(),
+            explorerUrl: z.string().optional(),
           }),
         )
         .optional(),

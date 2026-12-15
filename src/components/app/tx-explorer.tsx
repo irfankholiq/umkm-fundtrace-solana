@@ -19,7 +19,7 @@ import {
 } from "@/components/ui/table";
 import { fmtDate, rupiah } from "@/lib/data/calc";
 import type { DbState, LedgerTx, ReportStatus } from "@/lib/data/types";
-import { Empty, Hash, SimBadge, StatusBadge, TxTypeBadge } from "./ui-bits";
+import { ChainBadge, Empty, Hash, StatusBadge, TxTypeBadge } from "./ui-bits";
 
 export function umkmOfTx(db: DbState, tx: LedgerTx) {
   return db.umkms.find((u) => u.pseudoId === tx.recipientPseudoId);
@@ -190,10 +190,10 @@ export function TxExplorer({
                       )}
                     </TableCell>
                     <TableCell>
-                      <Hash value={t.txHash} />
+                      <Hash value={t.txHash} explorerUrl={t.explorerUrl} />
                     </TableCell>
                     <TableCell>
-                      <SimBadge />
+                      <ChainBadge source={t.source} explorerUrl={t.explorerUrl} />
                     </TableCell>
                   </TableRow>
                 );

@@ -65,6 +65,9 @@ export interface TxSummary {
   amount: number;
   timestamp: string;
   programId: string;
+  source?: string | undefined;
+  txHash?: string | undefined;
+  explorerUrl?: string | undefined;
 }
 
 export interface ReportSummary {

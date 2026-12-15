@@ -2,6 +2,8 @@
 // Supports Google Gemini (default) and OpenAI via environment variables.
 // Includes automatic Gemini model discovery/fallback via ListModels so deprecated
 // model names (404 NOT_FOUND) are automatically resolved to active models.
+// Generation also falls back to other Gemini models when the current one is out of
+// quota (429) or overloaded (503). Kuota free tier dihitung PER MODEL.
 // API keys are NEVER exposed to the client — this module is server-only.
 
 export type EmbeddingProvider = "gemini" | "openai" | "none";
@@ -18,7 +20,7 @@ export interface AiConfig {
 }
 
 const DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
-const DEFAULT_GEMINI_GENERATION_MODEL = "gemini-2.5-flash";
+const DEFAULT_GEMINI_GENERATION_MODEL = "gemini-3.5-flash-lite";
 
 const GEMINI_EMBEDDING_PREFERENCES = [
   "gemini-embedding-001",
@@ -29,9 +31,9 @@ const GEMINI_EMBEDDING_PREFERENCES = [
 ];
 
 const GEMINI_GENERATION_PREFERENCES = [
+  "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
   "gemini-3.5-flash",
-  "gemini-2.5-flash",
   "gemini-4-hydrogen",
   "gemini-2.5-flash-lite",
   "gemini-3.5-flash-lite",
@@ -39,6 +41,19 @@ const GEMINI_GENERATION_PREFERENCES = [
   "gemini-2.0-flash-lite",
   "gemini-1.5-flash",
 ];
+
+// Maksimal berapa model yang benar-benar dipanggil per pertanyaan (agar tidak lama
+// dan tidak boros permintaan).
+const MAX_GENERATION_MODEL_ATTEMPTS = 3;
+
+// Batas waktu satu panggilan generate, dan batas total semua percobaan model per pertanyaan.
+// Tanpa ini, koneksi yang menggantung membuat chat "memproses..." tanpa akhir.
+const GEMINI_GENERATION_TIMEOUT_MS = 20_000;
+const GEMINI_GENERATION_TOTAL_BUDGET_MS = 35_000;
+const GEMINI_EMBEDDING_TIMEOUT_MS = 20_000;
+
+// Status HTTP yang membuat kita pindah ke model cadangan (408 = timeout buatan kita).
+const FALLBACK_STATUSES = new Set([404, 408, 429, 500, 502, 503, 504]);
 
 // In-memory cache of working resolved models per API key fingerprint
 let cachedGeminiModels: {
@@ -49,6 +64,59 @@ let cachedGeminiModels: {
 
 function getKeySuffix(key: string): string {
   return key.slice(-6);
+}
+
+/** Error HTTP dari Gemini dengan status code, agar mudah diputuskan fallback-nya. */
+class GeminiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "GeminiHttpError";
+    this.status = status;
+  }
+}
+
+// Model yang baru saja gagal (kuota habis / tidak ada) dilewati sementara,
+// supaya pertanyaan berikutnya tidak membuang waktu mencobanya lagi.
+const modelCooldown = new Map<string, { until: number; error: GeminiHttpError }>();
+
+function cooldownKey(apiKey: string, model: string): string {
+  return `${getKeySuffix(apiKey)}:${model}`;
+}
+
+function setModelCooldown(apiKey: string, model: string, error: GeminiHttpError): void {
+  let ms = 0;
+  if (error.status === 404) {
+    ms = 60 * 60 * 1000; // model tidak ada: 1 jam
+  } else if (error.status === 408) {
+    ms = 60 * 1000; // model terlalu lambat: lewati 1 menit
+  } else if (error.status === 429) {
+    ms = /per ?day/i.test(error.message) ? 30 * 60 * 1000 : 60 * 1000; // harian: 30 menit, per menit: 1 menit
+  }
+  if (ms > 0) {
+    modelCooldown.set(cooldownKey(apiKey, model), { until: Date.now() + ms, error });
+  }
+}
+
+function getModelCooldown(apiKey: string, model: string): GeminiHttpError | null {
+  const key = cooldownKey(apiKey, model);
+  const entry = modelCooldown.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    modelCooldown.delete(key);
+    return null;
+  }
+  return entry.error;
+}
+
+/** Daftar model cadangan tambahan dari env: RAG_GENERATION_FALLBACK_MODELS=model-a,model-b */
+function getEnvFallbackModels(): string[] {
+  const raw = process.env["RAG_GENERATION_FALLBACK_MODELS"];
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
 }
 
 /** Read AI config from environment variables. */
@@ -311,6 +379,7 @@ async function callGeminiBatchEmbed(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(GEMINI_EMBEDDING_TIMEOUT_MS),
       body: JSON.stringify({
         requests: texts.map((text) => ({
           model: `models/${model}`,
@@ -379,40 +448,43 @@ async function generateGeminiEmbeddingsSequential(
   return results;
 }
 
-async function generateGeminiAnswer(
-  prompt: string,
-  apiKey: string,
-  model: string,
-  allowFallback = true,
-): Promise<string> {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 1024,
-          topP: 0.8,
-        },
-        safetySettings: [
-          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
-          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
-        ],
-      }),
-    },
-  );
+/** Satu panggilan generateContent ke satu model tertentu. */
+async function callGeminiGenerate(prompt: string, apiKey: string, model: string): Promise<string> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 1024,
+            topP: 0.8,
+          },
+          safetySettings: [
+            { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+            { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+          ],
+        }),
+      },
+    );
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new GeminiHttpError(
+        `Gemini generation error: 408 timeout setelah ${GEMINI_GENERATION_TIMEOUT_MS / 1000} detik (model ${model})`,
+        408,
+      );
+    }
+    throw err;
+  }
 
   if (!response.ok) {
     const err = await response.text();
-    if (allowFallback && response.status === 404) {
-      const nextModel = await resolveGeminiGenerationModel(apiKey, model);
-      console.info(`[RAG] Generation model "${model}" tidak tersedia, beralih ke "${nextModel}"`);
-      return generateGeminiAnswer(prompt, apiKey, nextModel, false);
-    }
-    throw new Error(`Gemini generation error: ${response.status} ${err}`);
+    throw new GeminiHttpError(`Gemini generation error: ${response.status} ${err}`, response.status);
   }
 
   const data = (await response.json()) as {
@@ -430,6 +502,68 @@ async function generateGeminiAnswer(
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!text) throw new Error("Gemini: respons kosong");
   return text;
+}
+
+/**
+ * Generate jawaban dengan model utama, lalu otomatis pindah ke model cadangan
+ * bila model sedang kehabisan kuota (429), overload (503/5xx), atau tidak ada (404).
+ * Urutan: model utama → RAG_GENERATION_FALLBACK_MODELS → daftar preferensi bawaan.
+ */
+async function generateGeminiAnswer(
+  prompt: string,
+  apiKey: string,
+  primaryModel: string,
+): Promise<string> {
+  const candidates = Array.from(
+    new Set([primaryModel, ...getEnvFallbackModels(), ...GEMINI_GENERATION_PREFERENCES]),
+  );
+
+  const errors: GeminiHttpError[] = [];
+  let attempts = 0;
+  const startedAt = Date.now();
+
+  for (const model of candidates) {
+    if (attempts >= MAX_GENERATION_MODEL_ATTEMPTS) break;
+    if (attempts > 0 && Date.now() - startedAt > GEMINI_GENERATION_TOTAL_BUDGET_MS) break;
+
+    // Lewati model yang baru saja gagal karena kuota/tidak ada.
+    const cooled = getModelCooldown(apiKey, model);
+    if (cooled) {
+      errors.push(cooled);
+      continue;
+    }
+
+    attempts++;
+    try {
+      const text = await callGeminiGenerate(prompt, apiKey, model);
+      if (model !== primaryModel) {
+        console.info(`[RAG] Model "${primaryModel}" tidak bisa dipakai, jawaban dari "${model}"`);
+      }
+      return text;
+    } catch (err) {
+      if (err instanceof GeminiHttpError && FALLBACK_STATUSES.has(err.status)) {
+        console.warn(`[RAG] Model "${model}" gagal (${err.status}), mencoba model lain...`);
+        setModelCooldown(apiKey, model, err);
+        errors.push(err);
+        continue;
+      }
+      // Error lain (API key salah, konten diblokir, dll) tidak diselesaikan dengan ganti model.
+      throw err;
+    }
+  }
+
+  // Semua model gagal karena 404: coba temukan model aktif lewat ListModels.
+  if (errors.length > 0 && errors.every((e) => e.status === 404)) {
+    const resolved = await resolveGeminiGenerationModel(apiKey, primaryModel);
+    console.info(`[RAG] Generation model "${primaryModel}" tidak tersedia, beralih ke "${resolved}"`);
+    return callGeminiGenerate(prompt, apiKey, resolved);
+  }
+
+  // Lempar error yang paling informatif: kuota dulu, lalu overload, lalu yang pertama.
+  const pick =
+    errors.find((e) => e.status === 429) ?? errors.find((e) => e.status === 503) ?? errors[0];
+  if (pick) throw pick;
+  throw new Error("Gemini generation error: tidak ada model yang dapat dipakai");
 }
 
 // ─── OpenAI Implementation ───────────────────────────────────────────────────

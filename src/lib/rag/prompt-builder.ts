@@ -154,10 +154,10 @@ function buildAppContextString(question: RagQuestion): string {
       .slice(0, 5)
       .map(
         (tx) =>
-          `  - ${tx.id}: ${tx.type} | Rp ${tx.amount.toLocaleString("id-ID")} | ${new Date(tx.timestamp).toLocaleDateString("id-ID")}`,
+          `  - ${tx.id}: ${tx.type} | Rp ${tx.amount.toLocaleString("id-ID")} | ${new Date(tx.timestamp).toLocaleDateString("id-ID")} | Sumber: ${tx.source ?? "SIMULASI"}${tx.source === "SOLANA_DEVNET" && tx.txHash ? ` | Signature: ${tx.txHash}` : ""}`,
       )
       .join("\n");
-    parts.push(`[Data Aplikasi: Transaksi Terbaru (Simulasi)]\n${txText}`);
+    parts.push(`[Data Aplikasi: Transaksi Terbaru]\n${txText}`);
   }
 
   if (ctx.recentReports && ctx.recentReports.length > 0) {

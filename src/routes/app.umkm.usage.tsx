@@ -1,11 +1,18 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { Loader2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { CATEGORIES } from "@/components/app/dash-data";
-import { Empty, Hash, PageHeader, StatusBadge } from "@/components/app/ui-bits";
+import {
+  ChainBadge,
+  ChainModeSwitch,
+  Empty,
+  Hash,
+  PageHeader,
+  StatusBadge,
+} from "@/components/app/ui-bits";
 import {
   AlertDialog,
-  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -34,6 +41,7 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { availableToSubmit, rupiah, validateUsage } from "@/lib/data/calc";
+import { getPhantomProvider } from "@/lib/data/solana";
 import { api, useAccount, useDb } from "@/lib/data/store";
 
 export const Route = createFileRoute("/app/umkm/usage")({ component: Usage });
@@ -48,6 +56,8 @@ function Usage() {
   const [note, setNote] = useState("");
   const [docName, setDocName] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [useSolana, setUseSolana] = useState(() => Boolean(getPhantomProvider()));
   const pid = me.programId;
   const avail = availableToSubmit(db, id, pid);
   const err = amount ? validateUsage(db, id, pid, Number(amount)) : null;
@@ -63,22 +73,34 @@ function Usage() {
     if (e) return void toast.error(e);
     setConfirm(true);
   };
-  const submit = () => {
-    setConfirm(false);
-    const r = api.submitUsage({
-      programId: pid,
-      category,
-      amount: Number(amount),
-      date,
-      note,
-      docName,
-    });
-    if (!r.ok) return void toast.error(r.error);
-    toast.success(`Laporan ${r.id} diajukan, menunggu verifikasi auditor`);
-    setAmount("");
-    setNote("");
-    setDocName("");
-    setCategory("");
+  const submit = async () => {
+    setSubmitting(true);
+    try {
+      const r = await api.submitUsageOnChain(
+        {
+          programId: pid,
+          category,
+          amount: Number(amount),
+          date,
+          note,
+          docName,
+        },
+        useSolana,
+      );
+      setConfirm(false);
+      if (!r.ok) return void toast.error(r.error);
+      toast.success(
+        r.source === "SOLANA_DEVNET"
+          ? `Laporan ${r.id} tercatat di Solana Devnet, menunggu verifikasi auditor`
+          : `Laporan ${r.id} diajukan, menunggu verifikasi auditor`,
+      );
+      setAmount("");
+      setNote("");
+      setDocName("");
+      setCategory("");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -146,7 +168,8 @@ function Usage() {
                 File tidak diunggah ke blockchain; hanya hash bukti yang dicatat.
               </p>
             </div>
-            <Button onClick={review} disabled={!!err} className="w-full">
+            <ChainModeSwitch useSolana={useSolana} onChange={setUseSolana} />
+            <Button onClick={review} disabled={!!err || submitting} className="w-full">
               Ajukan laporan
             </Button>
           </CardContent>
@@ -189,16 +212,27 @@ function Usage() {
                         <StatusBadge status={r.status} />
                       </TableCell>
                       <TableCell>
-                        <Link
-                          to="/app/tx/$id"
-                          params={{ id: r.txId }}
-                          className="font-mono text-xs text-primary hover:underline"
-                        >
-                          {r.txId}
-                        </Link>
-                        <div>
-                          <Hash value={db.ledger.find((t) => t.id === r.txId)?.txHash} />
-                        </div>
+                        {(() => {
+                          const ledgerTx = db.ledger.find((t) => t.id === r.txId);
+                          return (
+                            <div className="space-y-1">
+                              <Link
+                                to="/app/tx/$id"
+                                params={{ id: r.txId }}
+                                className="font-mono text-xs text-primary hover:underline"
+                              >
+                                {r.txId}
+                              </Link>
+                              <div>
+                                <Hash value={ledgerTx?.txHash} explorerUrl={ledgerTx?.explorerUrl} />
+                              </div>
+                              <ChainBadge
+                                source={ledgerTx?.source}
+                                explorerUrl={ledgerTx?.explorerUrl}
+                              />
+                            </div>
+                          );
+                        })()}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -208,18 +242,23 @@ function Usage() {
           </CardContent>
         </Card>
       </div>
-      <AlertDialog open={confirm} onOpenChange={setConfirm}>
+      <AlertDialog open={confirm} onOpenChange={(o) => !submitting && setConfirm(o)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Ajukan laporan penggunaan?</AlertDialogTitle>
             <AlertDialogDescription>
-              {category} • {rupiah(Number(amount))} • {docName}. Laporan akan menunggu verifikasi
-              auditor dan tidak dapat diubah.
+              {category} • {rupiah(Number(amount))} • {docName}.{" "}
+              {useSolana
+                ? "Phantom Wallet akan terbuka untuk mencatat hash laporan ke Solana Devnet."
+                : "Laporan akan menunggu verifikasi auditor dan tidak dapat diubah."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Batal</AlertDialogCancel>
-            <AlertDialogAction onClick={submit}>Ajukan</AlertDialogAction>
+            <AlertDialogCancel disabled={submitting}>Batal</AlertDialogCancel>
+            <Button onClick={submit} disabled={submitting}>
+              {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+              {submitting ? "Memproses di Solana..." : "Ajukan"}
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

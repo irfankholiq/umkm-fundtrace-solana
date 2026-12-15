@@ -41,6 +41,7 @@ export interface UsageReport {
 }
 
 export type TxType = "ALOKASI" | "PENGGUNAAN" | "VERIFIKASI" | "PENOLAKAN" | "KOREKSI";
+export type TxSource = "SIMULASI" | "SOLANA_DEVNET";
 export interface LedgerTx {
   id: string;
   type: TxType;
@@ -53,8 +54,10 @@ export interface LedgerTx {
   prevHash: string;
   txHash: string;
   blockNumber: number;
-  source: "SIMULASI";
-  status: "Terkonfirmasi (Simulasi)";
+  source: TxSource;
+  status: "Terkonfirmasi (Simulasi)" | "Terkonfirmasi (Solana Devnet)";
+  signer?: string;
+  explorerUrl?: string;
 }
 
 export interface AllocationMeta {

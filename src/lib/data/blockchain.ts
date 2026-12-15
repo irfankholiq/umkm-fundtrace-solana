@@ -5,10 +5,10 @@
 import type { LedgerTx, TxType } from "./types";
 
 export const chainConfig = {
-  mode: "simulation" as "simulation" | "hardhat",
-  rpcUrl: "http://127.0.0.1:8545",
-  contractAddress: null as string | null,
-  chainId: 31337,
+  mode: "solana-devnet" as "simulation" | "solana-devnet",
+  cluster: "devnet" as const,
+  rpcUrl: "https://api.devnet.solana.com",
+  memoProgramId: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
 };
 
 /** Deterministic 256-bit hex digest (simulation stand-in for keccak256/SHA-256). */
@@ -54,9 +54,21 @@ export const mockChain = {
       status: "Terkonfirmasi (Simulasi)",
     };
   },
-  /** Re-derive a tx hash from its payload to detect tampering. */
+  /** Re-derive a tx hash from its payload to detect tampering (local simulation records). */
   verifyTx(tx: LedgerTx): boolean {
-    const { prevHash, txHash: _h, blockNumber: _b, source: _s, status: _st, ...input } = tx;
+    if (tx.source === "SOLANA_DEVNET") {
+      return Boolean(tx.txHash && tx.txHash.length >= 32);
+    }
+    const {
+      prevHash,
+      txHash: _h,
+      blockNumber: _b,
+      source: _s,
+      status: _st,
+      signer: _sg,
+      explorerUrl: _ex,
+      ...input
+    } = tx;
     const payload = JSON.stringify({
       id: input.id,
       type: input.type,
